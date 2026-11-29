@@ -657,10 +657,7 @@ export async function handleInternalSend(env: MailEnv, userId: string, req: Requ
   const response = await deliver(env, userId, parsed);
   if (!response.ok) {
     // Let a corrected retry reuse the same Idempotency-Key after a failure.
-    await env.MAIL_DB.prepare('DELETE FROM mail_idempotency_keys WHERE user_id = ? AND idempotency_key = ?')
-      .bind(userId, key)
-      .run()
-      .catch(() => {});
+    await releaseIdempotency(env, userId, key);
   }
   return response;
 }
@@ -843,10 +840,7 @@ export async function handleExternalSend(env: MailEnv, userId: string, req: Requ
     const result = await env.MAIL_SEND.send(builder);
     providerMessageId = result?.messageId ?? '';
   } catch {
-    await env.MAIL_DB.prepare('DELETE FROM mail_idempotency_keys WHERE user_id = ? AND idempotency_key = ?')
-      .bind(userId, key)
-      .run()
-      .catch(() => {});
+    await releaseIdempotency(env, userId, key);
     return error('mail_send_failed', 502);
   }
 
@@ -954,6 +948,13 @@ export async function handleExternalSend(env: MailEnv, userId: string, req: Requ
   );
 
   if (!(await writeStaged(env, staged, statements))) {
+    // SMTP delivery already succeeded and cannot be rolled back. Release the
+    // claimed key so a retry can finish persisting the Sent copy, the outbound
+    // job row and the usage counters instead of being told duplicate: true
+    // forever. Trade-off: that retry re-sends via SMTP, so the recipient may
+    // receive a duplicate message. At-least-once delivery (possible duplicate)
+    // is preferable to permanently losing the sender's Sent copy and counters.
+    await releaseIdempotency(env, userId, key);
     return error('mail_delivery_failed', 500);
   }
   return json({ ok: true, message_id: retained.messageId, delivered: recipients.length });
@@ -1115,10 +1116,7 @@ export async function handleCreateDraft(env: MailEnv, userId: string, req: Reque
   }
 
   if (!(await writeStaged(env, staged, statements))) {
-    await env.MAIL_DB.prepare('DELETE FROM mail_idempotency_keys WHERE user_id = ? AND idempotency_key = ?')
-      .bind(userId, key)
-      .run()
-      .catch(() => {});
+    await releaseIdempotency(env, userId, key);
     return error('mail_draft_failed', 500);
   }
   return json({ ok: true, draft_id: draftId });

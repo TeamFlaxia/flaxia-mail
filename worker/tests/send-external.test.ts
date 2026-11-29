@@ -396,4 +396,91 @@ describe('external TLS send', () => {
     assert.equal(((await response.json()) as { error: string }).error, 'mail_rate_limited');
     sqlite.close();
   });
+
+  it('releases the idempotency key when staging fails after SMTP delivery', async () => {
+    // Regression: a successful send_email followed by a failed R2/D1 write used
+    // to leave the claimed key behind, so every retry answered duplicate: true
+    // while the Sent copy, outbound job and daily counter were never persisted.
+    for (const failure of ['r2', 'd1'] as const) {
+      const alice = await makeIdentity('user-alice', 'alice');
+      const sqlite = database(alice);
+      const { env: workingEnv, sent } = env(sqlite);
+      // Simulate persistence failing only after MAIL_SEND.send() has succeeded.
+      const failingEnv = (
+        failure === 'r2'
+          ? {
+              ...workingEnv,
+              MAIL_BUCKET: {
+                ...workingEnv.MAIL_BUCKET,
+                async put() {
+                  throw new Error('R2 unavailable');
+                },
+              },
+            }
+          : {
+              ...workingEnv,
+              MAIL_DB: {
+                ...workingEnv.MAIL_DB,
+                async batch() {
+                  throw new Error('D1 unavailable');
+                },
+              },
+            }
+      ) as unknown as MailEnv;
+
+      const compose = fields();
+      const sealed = await retained(alice, compose);
+      const body = {
+        message_id: sealed.message_id,
+        from: compose.from,
+        from_name: 'Alice',
+        to: compose.to,
+        cc: [],
+        bcc: [],
+        subject: compose.subject,
+        text: compose.text,
+        attachments: [],
+        retained: sealed,
+      };
+      const key = `staging-failure-${failure}`;
+
+      const failed = await postExternal(failingEnv, alice, body, key);
+      assert.equal(failed.status, 500);
+      assert.equal(((await failed.json()) as { error: string }).error, 'mail_delivery_failed');
+      assert.equal(sent.length, 1, 'SMTP delivery succeeded before persistence failed');
+      assert.equal(
+        sqlite
+          .prepare('SELECT 1 FROM mail_idempotency_keys WHERE user_id = ? AND idempotency_key = ?')
+          .get(alice.id, key),
+        undefined,
+        'the claimed key must be released so the client can retry',
+      );
+      assert.equal(
+        Number((sqlite.prepare('SELECT COUNT(*) AS count FROM mail_messages').get() as { count: number }).count),
+        0,
+        'no Sent copy was persisted by the failed attempt',
+      );
+
+      const retried = await postExternal(workingEnv, alice, body, key);
+      assert.equal(retried.status, 200, await retried.clone().text());
+      const result = (await retried.json()) as { ok: boolean; delivered: number; duplicate?: boolean };
+      assert.equal(result.ok, true);
+      assert.equal(result.duplicate, undefined, 'the retry must not be suppressed as a duplicate');
+      assert.equal(result.delivered, 1);
+      assert.equal(sent.length, 2, 'the retry re-delivers over SMTP (documented duplicate-send trade-off)');
+      assert.ok(
+        sqlite.prepare("SELECT 1 FROM mail_messages WHERE user_id = ? AND folder = 'sent'").get(alice.id),
+        'the Sent copy is persisted after the retry',
+      );
+      assert.ok(
+        sqlite.prepare("SELECT 1 FROM mail_outbound_jobs WHERE user_id = ? AND state = 'sent'").get(alice.id),
+        'the outbound job row is persisted after the retry',
+      );
+
+      const duplicate = await postExternal(workingEnv, alice, body, key);
+      assert.deepEqual(await duplicate.json(), { ok: true, duplicate: true });
+      assert.equal(sent.length, 2, 'a successful retry still suppresses later duplicates');
+      sqlite.close();
+    }
+  });
 });
