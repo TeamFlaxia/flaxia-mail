@@ -120,3 +120,9 @@ The Worker has no public `workers.dev` route. Only the service binding and the
 Email Routing `email()` handler are reachable.
 
 Protocol and schema specification: `flaxia/docs/mail.md`.
+
+## Credits
+
+- [Cloudflare Workers / D1 / R2 / Queues / Email Routing](https://workers.cloudflare.com/) — runtime and mail infrastructure
+- [PostalMime](https://github.com/postalsys/postal-mime) — MIME parsing
+- [TypeScript](https://www.typescriptlang.org/) / [Wrangler](https://developers.cloudflare.com/workers/wrangler/) — build and deployment
